@@ -4,14 +4,56 @@ use axum::{extract::{Query, State}, response::Html, routing::get, Router};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{net::TcpListener, sync::{Mutex, oneshot}};
 use std::io::{self, Write};
+use std::process::{Command, Stdio};
 use obws::{
     Client,
     requests::general::CallVendorRequest,
 };
 use serde_json::{json, Value};
 
+async fn check_saved_session() {
+    let Some(token) = load_session_token() else {
+        println!("No saved TikTok session.");
+        return;
+    };
+
+    let response = reqwest::Client::new()
+        .post("https://tiktokbridge-auth.khits-sts.workers.dev/session")
+        .json(&json!({ "session_token": token }))
+        .send()
+        .await;
+
+    match response {
+        Ok(response) => {
+            let status = response.status();
+
+            match response.json::<Value>().await {
+                Ok(result)
+                    if status.is_success()
+                        && result.get("success").and_then(Value::as_bool) == Some(true) =>
+                {
+                    let name = result
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Unknown");
+
+                    if let Err(error) = save_session_username(name) {
+                        println!("Warning: Could not save username: {error}");
+                    }
+                    println!("TikTok session restored. Logged in as: {name}");
+                }
+                _ => println!("Saved TikTok session is invalid or expired. Login again with option 2."),
+            }
+        }
+        Err(error) => println!("Could not verify saved TikTok session: {error}"),
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    println!("Checking saved TikTok login...");
+    check_saved_session().await;
+
     let mut obs: Option<Client> = None;
 
     loop {
@@ -26,14 +68,22 @@ async fn main() {
         println!("\n========================");
         println!("       TikTokBridge");
         println!("========================");
+        let tiktok_status = if load_session_token().is_some() {
+            format!("Logged in as {}", load_session_username().unwrap_or_else(|| "Unknown".into()))
+        } else {
+            "Not logged in".to_string()
+        };
+
         println!("OBS: {obs_status}");
+        println!("TikTok: {tiktok_status}");
         println!("\n[1] Connect to OBS");
         println!("[2] Login with TikTok");
         println!("[3] Check vertical stream");
         println!("[4] Start vertical stream");
         println!("[5] Stop vertical stream");
         println!("[6] Configure TikTok destination");
-        println!("[7] Exit");
+        println!("[7] Logout from TikTok");
+        println!("[8] Exit");
 
         print!("\nSelect an option: ");
         io::stdout().flush().unwrap();
@@ -72,7 +122,26 @@ async fn main() {
                     println!("Connect to OBS first (option 1).");
                 }
             },
+            "404" => println!("\n  404-Linux x TikTokBridge\n  No bugs found. Only features not discovered yet.\n  u want perfection? do it urself.\n"),
             "7" => {
+                print!("Are you sure you want to log out? (y/n): ");
+                io::stdout().flush().unwrap();
+
+                let mut confirmation = String::new();
+                io::stdin().read_line(&mut confirmation).unwrap();
+
+                match confirmation.trim().to_lowercase().as_str() {
+                    "y" | "yes" => {
+                        match logout_tiktok().await {
+                            Ok(()) => println!("Logged out successfully."),
+                            Err(error) => println!("Logout failed: {error}"),
+                        }
+                    }
+                    "n" | "no" => println!("Logout cancelled."),
+                    _ => println!("Please enter y or n. Logout cancelled."),
+                }
+            }
+            "8" => {
                 println!("Goodbye!");
                 break;
             }
@@ -432,14 +501,199 @@ async fn login_tiktok() {
     println!("Waiting for TikTok authorization...");
 
     match receiver.await {
-        Ok(Ok(_authorization_code)) => {
-            println!("Authorization code received successfully!");
-            println!("Token exchange is not implemented yet.");
+        Ok(Ok(authorization_code)) => {
+            println!("Authorization received. Contacting TikTokBridge backend...");
+
+            let response = reqwest::Client::new()
+                .post("https://tiktokbridge-auth.khits-sts.workers.dev/token")
+                .json(&json!({
+                    "code": authorization_code,
+                    "code_verifier": verifier
+                }))
+                .send()
+                .await;
+
+            match response {
+                Ok(response) => {
+                    let status = response.status();
+
+                    match response.json::<Value>().await {
+                        Ok(result)
+                            if status.is_success()
+                                && result.get("success").and_then(Value::as_bool) == Some(true) =>
+                        {
+                            let display_name = result
+                                .get("display_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Unknown");
+
+                            match result.get("session_token").and_then(Value::as_str) {
+                                Some(token) => match save_session_token(token) {
+                                    Ok(()) => {
+                                        println!("TikTok login completed successfully!");
+                                        println!("Logged in as: {display_name}");
+                                        if let Err(error) = save_session_username(display_name) {
+                                            println!("Warning: Could not save username: {error}");
+                                        }
+                                        println!("Session saved securely in your Linux keyring.");
+                                    }
+                                    Err(error) => {
+                                        println!("TikTok login succeeded, but session saving failed: {error}");
+                                    }
+                                },
+                                None => println!("Login succeeded, but Cloudflare did not return a session token."),
+                            }
+                        }
+                        _ => println!("Token exchange failed (HTTP {status})."),
+                    }
+                }
+                Err(error) => println!("Could not reach Cloudflare: {error}"),
+            }
         }
         Ok(Err(error)) => println!("{error}"),
         Err(_) => println!("Callback channel closed unexpectedly."),
     }
 
-    let _ = verifier;
     server.abort();
+}
+
+fn save_session_username(username: &str) -> Result<(), String> {
+    let mut child = Command::new("secret-tool")
+        .args(["store", "--label=TikTokBridge username", "application", "tiktokbridge_username"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not access Linux keyring: {e}"))?;
+
+    child.stdin.take()
+        .ok_or("Could not open keyring input")?
+        .write_all(username.as_bytes())
+        .map_err(|e| format!("Could not save username: {e}"))?;
+
+    let output = child.wait_with_output()
+        .map_err(|e| format!("Keyring process failed: {e}"))?;
+
+    if !output.status.success() {
+        return Err("Linux keyring rejected the username.".into());
+    }
+
+    Ok(())
+}
+
+fn load_session_username() -> Option<String> {
+    let output = Command::new("secret-tool")
+        .args(["lookup", "application", "tiktokbridge_username"])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let username = String::from_utf8(output.stdout).ok()?;
+    let username = username.trim();
+
+    if username.is_empty() {
+        None
+    } else {
+        Some(username.to_string())
+    }
+}
+
+fn save_session_token(token: &str) -> Result<(), String> {
+    let mut child = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=TikTokBridge",
+            "application",
+            "tiktokbridge",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not access Linux keyring: {e}"))?;
+
+    child.stdin.take()
+        .ok_or("Could not open keyring input")?
+        .write_all(token.as_bytes())
+        .map_err(|e| format!("Could not save session token: {e}"))?;
+
+    let output = child.wait_with_output()
+        .map_err(|e| format!("Keyring process failed: {e}"))?;
+
+    if !output.status.success() {
+        return Err("Linux keyring rejected the session token.".into());
+    }
+
+    Ok(())
+}
+
+fn load_session_token() -> Option<String> {
+    let output = Command::new("secret-tool")
+        .args(["lookup", "application", "tiktokbridge"])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let token = String::from_utf8(output.stdout).ok()?;
+    let token = token.trim();
+
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+async fn logout_tiktok() -> Result<(), String> {
+    let Some(token) = load_session_token() else {
+        return Err("No saved TikTok session.".into());
+    };
+
+    let response = reqwest::Client::new()
+        .post("https://tiktokbridge-auth.khits-sts.workers.dev/logout")
+        .json(&json!({ "session_token": token }))
+        .send()
+        .await
+        .map_err(|e| format!("Could not contact the login server: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("Login server returned HTTP {}.", response.status()));
+    }
+
+    let result = response.json::<Value>().await
+        .map_err(|_| "Invalid response from the login server.".to_string())?;
+
+    if result.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err("The login server did not confirm logout.".into());
+    }
+
+    delete_session_token()
+}
+
+fn delete_session_token() -> Result<(), String> {
+    let output = Command::new("secret-tool")
+        .args(["clear", "application", "tiktokbridge"])
+        .output()
+        .map_err(|e| format!("Could not access Linux keyring: {e}"))?;
+
+    if !output.status.success() {
+        return Err("Could not remove the saved session.".into());
+    }
+
+    let username_output = Command::new("secret-tool")
+        .args(["clear", "application", "tiktokbridge_username"])
+        .output()
+        .map_err(|e| format!("Could not clear saved username: {e}"))?;
+
+    if !username_output.status.success() {
+        return Err("Session removed, but saved username could not be cleared.".into());
+    }
+
+    Ok(())
 }
