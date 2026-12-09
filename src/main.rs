@@ -1,3 +1,8 @@
+use sha2::Digest;
+use url::Url;
+use axum::{extract::{Query, State}, response::Html, routing::get, Router};
+use std::{collections::HashMap, sync::Arc};
+use tokio::{net::TcpListener, sync::{Mutex, oneshot}};
 use std::io::{self, Write};
 use obws::{
     Client,
@@ -38,7 +43,7 @@ async fn main() {
 
         match choice.trim() {
             "1" => connect_obs(&mut obs).await,
-            "2" => println!("\nTikTok browser login coming next."),
+            "2" => login_tiktok().await,
             "3" => {
                 if let Some(client) = obs.as_ref() {
                     check_vertical(client).await;
@@ -266,4 +271,175 @@ async fn configure_tiktok(client: &Client) {
         Ok(_) => println!("Aitum could not update the stream key."),
         Err(error) => println!("Stream key update failed: {error}"),
     }
+}
+
+fn generate_pkce() -> Result<(String, String), String> {
+    let mut random = [0u8; 64];
+
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("Random generation failed: {e}"))?;
+
+    let verifier = random.iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let digest = sha2::Sha256::digest(verifier.as_bytes());
+
+    let challenge = digest.iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    Ok((verifier, challenge))
+}
+
+fn generate_state() -> Result<String, String> {
+    let mut random = [0u8; 32];
+
+    getrandom::fill(&mut random)
+        .map_err(|e| format!("State generation failed: {e}"))?;
+
+    Ok(random.iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+#[derive(Clone)]
+struct OAuthState {
+    expected_state: String,
+    sender: Arc<Mutex<Option<oneshot::Sender<Result<String, String>>>>>,
+}
+
+async fn oauth_callback(
+    State(state): State<OAuthState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Html<String> {
+    let result = if let Some(error) = params.get("error") {
+        Err(format!("TikTok authorization failed: {error}"))
+    } else {
+        match (params.get("state"), params.get("code")) {
+            (Some(returned_state), Some(code))
+                if returned_state == &state.expected_state =>
+            {
+                Ok(code.clone())
+            }
+            (Some(_), _) => Err("OAuth state did not match. Login rejected.".to_string()),
+            _ => Err("TikTok callback did not include the required parameters.".to_string()),
+        }
+    };
+
+    if let Some(sender) = state.sender.lock().await.take() {
+        let _ = sender.send(result.clone());
+    }
+
+    let message = match result {
+        Ok(_) => "TikTok authorization received. You can return to TikTokBridge.",
+        Err(_) => "TikTok authorization could not be completed. Return to TikTokBridge.",
+    };
+
+    Html(format!("<!doctype html><html><body><h2>{message}</h2></body></html>"))
+}
+
+async fn login_tiktok() {
+    println!("\nTikTok Login Kit");
+
+    let config_path = format!("{}/.config/tiktokbridge/config", std::env::var("HOME").unwrap_or_default());
+    let config = match std::fs::read_to_string(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            println!("Could not read TikTokBridge config: {error}");
+            return;
+        }
+    };
+
+    let client_key = match config.lines()
+        .find_map(|line| line.strip_prefix("client_key="))
+        .map(str::trim)
+        .filter(|key| !key.is_empty() && *key != "YOUR_TIKTOK_CLIENT_KEY")
+    {
+        Some(key) => key.to_string(),
+        None => {
+            println!("Client Key is missing from config.");
+            return;
+        }
+    };
+
+    if client_key.is_empty() {
+        println!("Client Key cannot be empty.");
+        return;
+    }
+
+    let (verifier, challenge) = match generate_pkce() {
+        Ok(values) => values,
+        Err(error) => {
+            println!("{error}");
+            return;
+        }
+    };
+
+    let state_value = match generate_state() {
+        Ok(value) => value,
+        Err(error) => {
+            println!("{error}");
+            return;
+        }
+    };
+
+    let (sender, receiver) = oneshot::channel();
+
+    let callback_state = OAuthState {
+        expected_state: state_value.clone(),
+        sender: Arc::new(Mutex::new(Some(sender))),
+    };
+
+    let listener = match TcpListener::bind("127.0.0.1:3455").await {
+        Ok(listener) => listener,
+        Err(error) => {
+            println!("Could not start callback listener: {error}");
+            return;
+        }
+    };
+
+    let app = Router::new()
+        .route("/callback/", get(oauth_callback))
+        .with_state(callback_state);
+
+    let server = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("Callback server error: {error}");
+        }
+    });
+
+    let mut auth_url = Url::parse("https://www.tiktok.com/v2/auth/authorize/")
+        .unwrap();
+
+    auth_url.query_pairs_mut()
+        .append_pair("client_key", &client_key)
+        .append_pair("scope", "user.info.basic")
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", "http://127.0.0.1:3455/callback/")
+        .append_pair("state", &state_value)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256");
+
+    println!("Opening TikTok login in your browser...");
+
+    if let Err(error) = open::that(auth_url.as_str()) {
+        println!("Could not open browser: {error}");
+        server.abort();
+        return;
+    }
+
+    println!("Waiting for TikTok authorization...");
+
+    match receiver.await {
+        Ok(Ok(_authorization_code)) => {
+            println!("Authorization code received successfully!");
+            println!("Token exchange is not implemented yet.");
+        }
+        Ok(Err(error)) => println!("{error}"),
+        Err(_) => println!("Callback channel closed unexpectedly."),
+    }
+
+    let _ = verifier;
+    server.abort();
 }
